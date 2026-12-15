@@ -1,10 +1,10 @@
 # app/main.py
-from fastapi import APIRouter, FastAPI, HTTPException, Depends, Header, Query, Request, status
+from fastapi import APIRouter, FastAPI, HTTPException, Depends, Header, Query, Request, Response, status
 from typing import Annotated, Optional
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import text, desc
+from sqlalchemy import text, desc, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql import func
 from datetime import datetime, timezone
@@ -674,6 +674,34 @@ def get_wake_target(user_id: UUID = Depends(scoped_user_id), db: Session = Depen
     return query.all()
 
 
+@protected.get("/users_intake/{entry_id}", response_model=schemas.UsersRealTimeIntake_DB_Response)
+def current_intake_revision(
+    entry_id: int, response: Response, owner: UUID = Depends(scoped_user_id),
+    db: Session = Depends(get_db),
+):
+    """Follow this drink only, including revisions omitted by the active list."""
+    response.headers["Cache-Control"] = "private, no-store"
+    row = UsersRealTimeIntake
+    owned = select(row.id).where(row.user_id == owner)
+    chain = owned.where(row.id == entry_id).cte("intake_revisions", recursive=True)
+    # UNION deduplicates ids even if an old import contains a cycle.
+    chain = chain.union(owned.join(chain, row.edited_from_id == chain.c.id))
+    current = db.query(row).join(chain, row.id == chain.c.id).filter(
+        row.user_id == owner, row.is_active.is_(True),
+        row.deleted_at.is_(None), row.invalidated_at.is_(None),
+    ).limit(2).all()
+    if not current:
+        raise HTTPException(404, "record_not_found")
+    if len(current) != 1:
+        raise HTTPException(409, "record_version_conflict")
+    result = schemas.UsersRealTimeIntake_DB_Response.model_validate(current[0])
+    # As in _replayed_intake, a timestamp without an offset represents UTC.
+    at = result.taking_timestamp
+    result.taking_timestamp = (at.astimezone(timezone.utc) if at.tzinfo
+                               else at.replace(tzinfo=timezone.utc))
+    return result
+
+
 @protected.get("/users_intake/", response_model=list[schemas.UsersRealTimeIntake_DB_Response])
 def get_intake_data(user_id: UUID = Depends(scoped_user_id), db: Session = Depends(get_db)):
     query = db.query(models.UsersRealTimeIntake).filter(
@@ -931,6 +959,13 @@ def update_user_intake(entry_id: int, data: schemas.UsersRealTimeIntakeUpdate,
     try:
         write = RecordWrite(db, owner, operation_id, f"intake:update:{entry_id}", data)
         if write.replay:
+            # A receipt proves a past write, not that it is still current.
+            active = db.query(UsersRealTimeIntake.id).filter_by(
+                id=write.replay["id"], user_id=owner, is_active=True,
+                deleted_at=None, invalidated_at=None,
+            ).first()
+            if active is None:
+                raise HTTPException(409, "record_version_conflict")
             return write.replay
         old_entry = db.query(models.UsersRealTimeIntake).filter(
             models.UsersRealTimeIntake.user_id == owner,

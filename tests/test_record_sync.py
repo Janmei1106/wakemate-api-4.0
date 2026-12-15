@@ -76,6 +76,39 @@ class RecordSyncTests(unittest.TestCase):
             active = self.client.get(f'/users_{kind}/', headers=self.headers).json()
             self.assertEqual([r['id'] for r in active], second.json()['ids'])
 
+    @patch('app.main.trigger_calculation', return_value={'status': 'ok'})
+    def test_recovery_follows_only_owned_revisions_and_never_writes(self, calc):
+        fields = dict(drink_name='Cup', caffeine_amount=95, taking_timestamp='2026-12-10T03:00:00Z')
+        root = self.create('intake', fields, self.key()).json()['id']
+        url = f'/users_intake/{root}'
+        def read():
+            return self.client.get(url, headers=self.headers)
+
+        self.assertEqual(read().json()['id'], root)
+        latest = root
+        first_key = self.key()
+        for amount in [49, 52, 80]:
+            fields['caffeine_amount'] = amount
+            headers = first_key if amount == 49 else self.key()
+            latest = self.client.put(f'/users_intake/{latest}', headers=headers, json=fields).json()['id']
+        replay = self.client.put(url, headers=first_key, json={**fields, 'caffeine_amount': 49})
+        self.assertEqual(replay.status_code, 409)
+        self.assertEqual(replay.json()['detail'], 'record_version_conflict')
+        self.create('intake', fields, self.key())  # an unrelated but identical drink
+        response = read()
+        self.assertEqual(response.json()['id'], latest)
+        self.assertEqual(response.json()['caffeine_amount'], 80)
+        self.assertEqual(response.json()['taking_timestamp'], '2026-12-10T03:00:00Z')
+        self.assertIn('no-store', response.headers['cache-control'])
+        other = {'Authorization': 'Bearer '+self.login('b@example.com')['access_token']}
+        self.assertEqual(self.client.get(url, headers=other).status_code, 404)
+        self.assertEqual(self.client.get(url, headers=self.headers, params={'user_id': str(self.b)}).status_code, 403)
+        self.assertEqual(calc.call_count, 5)
+        self.assertEqual(self.client.delete(f'/users_intake/{latest}', headers=self.key()).status_code, 200)
+        self.assertEqual(read().status_code, 404)
+        self.assertEqual(self.client.put(url, headers=first_key, json={**fields, 'caffeine_amount': 49}).status_code, 409)
+        self.assertEqual(calc.call_count, 6)
+
     def test_unrelated_owner_cannot_replay_and_receipt_is_atomic(self):
         fields = dict(drink_name='Cup', caffeine_amount=95, taking_timestamp='2026-12-12T03:00:00Z')
         original = self.create('intake', fields).json()['id']
