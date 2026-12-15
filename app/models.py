@@ -132,6 +132,15 @@ class UsersRealTimeIntake(Base):
     user = relationship("User", back_populates="intake_data")
 
 
+class IntakeSubmission(Base):
+    """A retry references the original row, not a drink with similar values."""
+    __tablename__ = "intake_submissions"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.user_id"), primary_key=True)
+    operation_id = Column(UUID(as_uuid=True), primary_key=True)
+    intake_id = Column(Integer, ForeignKey("users_real_time_intake.id", ondelete="CASCADE"), nullable=False)
+
+
 class UsersPVTResults(Base):
     __tablename__ = "users_pvt_results"
 

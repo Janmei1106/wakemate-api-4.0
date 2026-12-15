@@ -1,5 +1,6 @@
 # app/main.py
-from fastapi import APIRouter, FastAPI, HTTPException, Depends, Query, Request, status
+from fastapi import APIRouter, FastAPI, HTTPException, Depends, Header, Query, Request, status
+from typing import Annotated, Optional
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
@@ -151,6 +152,8 @@ def _validate_caffeine_intake(drink_name: str | None, caffeine_amount: int | Non
 
 
 def _validate_pvt_result(data: schemas.UsersPVTResultsCreate):
+    if data.interrupted:
+        raise HTTPException(status_code=400, detail="pvt_interrupted")
     if not MIN_PVT_MEAN_RT_MS <= data.mean_rt <= MAX_PVT_MEAN_RT_MS:
         raise HTTPException(
             status_code=400,
@@ -241,7 +244,7 @@ app.add_middleware(
     allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
 
 
@@ -491,10 +494,39 @@ def create_user_wake(data: schemas.UsersTargetWakingPeriodCreate, db: Session = 
         raise HTTPException(status_code=500, detail="database_operation_failed")
 
 
+def _replayed_intake(db, data, operation_id):
+    # Serialize first writes for this owner; the composite key also enforces
+    # uniqueness if two API instances serve the same request concurrently.
+    db.query(User).filter(User.user_id == data.user_id).with_for_update().one()
+    previous = db.get(models.IntakeSubmission, (data.user_id, operation_id))
+    if previous is None:
+        return None
+    original = db.get(UsersRealTimeIntake, previous.intake_id)
+
+    def utc(at):
+        return at.astimezone(timezone.utc) if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+    if (original is None or original.user_id != data.user_id or not original.is_active
+            or original.deleted_at or original.invalidated_at
+            or original.drink_name != data.drink_name
+            or original.caffeine_amount != data.caffeine_amount
+            or utc(original.taking_timestamp) != utc(data.taking_timestamp)):
+        raise HTTPException(status_code=409, detail="intake_submission_conflict")
+    return {"status": "success", "id": original.id, "calculation": {"status": "already_saved"}}
+
+
 @protected.post("/users_intake/", response_model=schemas.UsersRealTimeIntakeCreate_API_Response)
-def create_user_intake(data: schemas.UsersRealTimeIntakeCreate, db: Session = Depends(get_db)):
+def create_user_intake(
+    data: schemas.UsersRealTimeIntakeCreate,
+    db: Session = Depends(get_db),
+    operation_id: Annotated[Optional[UUID], Header(alias="Idempotency-Key")] = None,
+):
     _validate_caffeine_intake(data.drink_name, data.caffeine_amount)
     try:
+        if operation_id is not None:
+            existing = _replayed_intake(db, data, operation_id)
+            if existing is not None:
+                return existing
         now = datetime.now(timezone.utc)
 
         entry = models.UsersRealTimeIntake(
@@ -511,6 +543,11 @@ def create_user_intake(data: schemas.UsersRealTimeIntakeCreate, db: Session = De
         )
 
         db.add(entry)
+        if operation_id is not None:
+            db.flush()
+            db.add(models.IntakeSubmission(
+                user_id=data.user_id, operation_id=operation_id, intake_id=entry.id,
+            ))
         db.commit()
         db.refresh(entry)
 
@@ -522,6 +559,9 @@ def create_user_intake(data: schemas.UsersRealTimeIntakeCreate, db: Session = De
             "calculation": calc_result
         }
 
+    except HTTPException:
+        db.rollback()
+        raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail="database_operation_failed")

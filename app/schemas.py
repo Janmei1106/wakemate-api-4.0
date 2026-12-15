@@ -172,6 +172,9 @@ class UsersRealTimeIntakeCreate_API_Response(BaseModel):
 
 # --- 使用者反應時間測試結果 (PVT) ---
 class UsersPVTResultsCreate(BaseModel):
+    # Validation metadata only; save_pvt_result persists model_dump() as-is.
+    interrupted: bool = Field(default=False, exclude=True)
+    valid_responses: Optional[int] = Field(default=None, ge=1, exclude=True)
     user_id: UUID
     mean_rt: float
     lapses: int
