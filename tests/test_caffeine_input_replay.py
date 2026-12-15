@@ -16,7 +16,7 @@ def at(hour, minute=0):
     return datetime(2026, 11, 6, hour, minute, tzinfo=TAIPEI)
 
 
-def replay(module, *, intake=True, personalized=True, query_id=SUBJECT, supplied=None):
+def replay(module, *, intake=True, intake_at=None, personalized=True, query_id=SUBJECT, supplied=None):
     """Exercise the real calculation; only database I/O and its clock are stubbed."""
     now = at(16, 8)
     conn = Mock()
@@ -26,7 +26,12 @@ def replay(module, *, intake=True, personalized=True, query_id=SUBJECT, supplied
     def rows():
         sql = ' '.join(cur.execute.call_args.args[0].split())
         if 'SELECT user_id, m_c' in sql:
-            return [PARAMS] if personalized else []
+            if not personalized:
+                return []
+            # The pre-Dec 6 calculator reads trait as well; the graph does not.
+            if 'trait_alertness' in sql:
+                return [(*PARAMS[:-1], P0 - 270, P0)]
+            return [PARAMS]
         if sql.startswith('SELECT user_id, target_start_time'):
             return [(str(SUBJECT), at(10), at(12, 30)), (str(SUBJECT), at(14), at(17, 30))]
         if sql.startswith('SELECT target_start_time'):
@@ -36,7 +41,7 @@ def replay(module, *, intake=True, personalized=True, query_id=SUBJECT, supplied
         if sql.startswith('SELECT sleep_start_time'):
             return [(at(0), at(7))]
         if sql.startswith('SELECT taking_timestamp'):
-            return [(at(8, 30), 61)] if intake else []
+            return [(intake_at or at(8, 30), 61)] if intake else []
         if sql.startswith('SELECT recommended_caffeine_amount'):
             return []
         raise AssertionError(sql)
@@ -54,22 +59,35 @@ def schedule(**kwargs):
 
 
 class CaffeineInputReplayTests(unittest.TestCase):
-    def test_november_6_counterfactuals_keep_1700_slot(self):
+    def test_november_6_pre_december_api_replay(self):
+        # UUID request, string database key, 61 mg at 08:30. This reproduces
+        # the historical output, not a clinical assessment of the dose.
+        self.assertEqual(schedule(), [(at(17), 125)])
+        self.assertEqual(schedule(intake=False), [(at(17), 125)])
+        self.assertEqual(schedule(query_id=str(SUBJECT)), [(at(17), 100)])
+
+    def test_legacy_lookback_boundary_for_afternoon_target(self):
+        self.assertEqual(schedule(intake_at=at(8, 59)), [(at(17), 125)])
+        self.assertEqual(schedule(intake_at=at(9)), [(at(17), 100)])
+
+    def test_matching_keys_and_in_window_intake_keep_1700_slot(self):
         for intake, personalized, expected in [
             (False, False, 125), (True, False, 100),
             (False, True, 100), (True, True, 50),
         ]:
             with self.subTest(intake=intake, personalized=personalized):
-                self.assertEqual(schedule(intake=intake, personalized=personalized),
+                self.assertEqual(schedule(intake=intake, intake_at=at(9), personalized=personalized,
+                                          query_id=str(SUBJECT)),
                                  [(at(17), expected)])
 
-    def test_supplied_uuid_key_from_batch_matches_string_user(self):
+    def test_legacy_batch_requires_matching_key_types(self):
         supplied = {SUBJECT: dict(m_c=1.0, k_a=1.25, k_c=0.09, trait=P0-270, p0_value=P0)}
-        self.assertEqual(schedule(query_id=str(SUBJECT), supplied=supplied), [(at(17), 50)])
+        self.assertEqual(schedule(query_id=SUBJECT, supplied=supplied), [(at(17), 100)])
+        self.assertEqual(schedule(query_id=str(SUBJECT), supplied=supplied), [(at(17), 125)])
 
     def test_another_users_parameters_never_match(self):
         supplied = {UUID(int=2): dict(m_c=1.0, k_a=1.25, k_c=0.09, trait=P0-270, p0_value=P0)}
-        self.assertEqual(schedule(supplied=supplied), [(at(17), 100)])
+        self.assertEqual(schedule(supplied=supplied), [(at(17), 125)])
 
     def test_graph_uses_same_personal_baseline_and_morning_intake(self):
         hours = {r[1]: r for r in replay(alertness_data)}
