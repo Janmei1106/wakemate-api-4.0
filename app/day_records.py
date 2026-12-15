@@ -5,13 +5,14 @@ from datetime import datetime, time, timedelta, timezone
 from fastapi import HTTPException
 
 from app import models
+from app.record_sync import RecordWrite
 from core.period_validation import overlap_detail
 
 
 TAIPEI = timezone(timedelta(hours=8))
 
 
-def replace_day_records(db, request, kind):
+def replace_day_records(db, request, kind, operation_id=None):
     if kind == "sleep":
         model = models.UsersRealSleepData
         other = models.UsersTargetWakingPeriod
@@ -26,12 +27,9 @@ def replace_day_records(db, request, kind):
         day_field = model.target_start_time
 
     try:
-        # Serialize replacements for one user, even from two devices.
-        user = db.query(models.User).filter(
-            models.User.user_id == request.user_id
-        ).with_for_update().first()
-        if user is None:
-            raise HTTPException(404, detail="user_not_found")
+        write = RecordWrite(db, request.user_id, operation_id, f"{kind}:day", request)
+        if write.replay:
+            return write.replay
 
         periods = []
         for period in request.periods:
@@ -57,6 +55,9 @@ def replace_day_records(db, request, kind):
             model.invalidated_at.is_(None),
         )
         old = active.filter(day_field >= begin, day_field < finish).order_by(model.id).all()
+
+        if request.expected_ids is not None and sorted(request.expected_ids) != [row.id for row in old]:
+            raise HTTPException(409, detail="record_version_conflict")
 
         for start, end in periods:
             conflict = db.query(other).filter(
@@ -85,7 +86,7 @@ def replace_day_records(db, request, kind):
         old_periods = sorted((utc(getattr(row, start_name)), utc(getattr(row, end_name))) for row in old)
         if old_periods == periods:
             ids = [row.id for row in old]
-            db.commit()
+            write.commit(ids=ids, changed=False)
             return {"status": "success", "ids": ids, "changed": False}
 
         now = datetime.now(timezone.utc)
@@ -112,7 +113,7 @@ def replace_day_records(db, request, kind):
         ).update({"is_active": False}, synchronize_session=False)
         db.flush()
         ids = [entry.id for entry in new]
-        db.commit()
+        write.commit(ids=ids, changed=True)
         return {"status": "success", "ids": ids, "changed": True}
     except Exception:
         db.rollback()

@@ -65,6 +65,8 @@ class ReplaceDayRecords(BaseModel):
     user_id: UUID
     day: date
     periods: List[DayTimePeriod] = Field(min_length=1, max_length=32)
+    # None means a legacy client. An empty list explicitly expects an empty day.
+    expected_ids: Optional[List[int]] = None
 
 
 class UsersRealSleepDataCreate(BaseModel):

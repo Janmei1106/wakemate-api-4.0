@@ -34,6 +34,7 @@ import atexit
 import os
 from fastapi.responses import PlainTextResponse
 from app.day_records import replace_day_records
+from app.record_sync import OperationKey, RecordWrite, lock_owner
 from app.pvt_records import save_pvt_result
 from core.period_validation import first_recommendation_overlap, overlap_detail
 
@@ -384,21 +385,28 @@ def upsert_user_body_info(data: schemas.UsersBodyInfoCreate, db: Session = Depen
 
 
 @protected.post("/users_sleep/replace_day")
-def replace_sleep_day(data: schemas.ReplaceDayRecords, db: Session = Depends(get_db)):
-    result = replace_day_records(db, data, "sleep")
+def replace_sleep_day(data: schemas.ReplaceDayRecords, operation_id: OperationKey = None, db: Session = Depends(get_db)):
+    result = replace_day_records(db, data, "sleep", operation_id)
+    if "calculation" in result:
+        return result
     result["calculation"] = trigger_calculation(data.user_id) if result["changed"] else {"status": "unchanged"}
     return result
 
 
 @protected.post("/users_wake/replace_day")
-def replace_wake_day(data: schemas.ReplaceDayRecords, db: Session = Depends(get_db)):
-    result = replace_day_records(db, data, "wake")
+def replace_wake_day(data: schemas.ReplaceDayRecords, operation_id: OperationKey = None, db: Session = Depends(get_db)):
+    result = replace_day_records(db, data, "wake", operation_id)
+    if "calculation" in result:
+        return result
     result["calculation"] = trigger_calculation(data.user_id) if result["changed"] else {"status": "unchanged"}
     return result
 
 
 @protected.post("/users_sleep/", response_model=schemas.UsersRealSleepDataCreate_API_Response)
-def create_user_sleep(data: schemas.UsersRealSleepDataCreate, db: Session = Depends(get_db)):
+def create_user_sleep(data: schemas.UsersRealSleepDataCreate, operation_id: OperationKey = None, db: Session = Depends(get_db)):
+    write = RecordWrite(db, data.user_id, operation_id, "sleep:create", data)
+    if write.replay:
+        return write.replay
     _validate_time_range(
         data.sleep_start_time,
         data.sleep_end_time,
@@ -429,7 +437,8 @@ def create_user_sleep(data: schemas.UsersRealSleepDataCreate, db: Session = Depe
         )
 
         db.add(entry)
-        db.commit()
+        db.flush()
+        write.commit(id=entry.id)
         db.refresh(entry)
 
         calc_result = trigger_calculation(entry.user_id)
@@ -447,7 +456,10 @@ def create_user_sleep(data: schemas.UsersRealSleepDataCreate, db: Session = Depe
 
 
 @protected.post("/users_wake/", response_model=schemas.UsersTargetWakingPeriodCreate_API_Response)
-def create_user_wake(data: schemas.UsersTargetWakingPeriodCreate, db: Session = Depends(get_db)):
+def create_user_wake(data: schemas.UsersTargetWakingPeriodCreate, operation_id: OperationKey = None, db: Session = Depends(get_db)):
+    write = RecordWrite(db, data.user_id, operation_id, "wake:create", data)
+    if write.replay:
+        return write.replay
     _validate_time_range(
         data.target_start_time,
         data.target_end_time,
@@ -478,7 +490,8 @@ def create_user_wake(data: schemas.UsersTargetWakingPeriodCreate, db: Session = 
         )
 
         db.add(entry)
-        db.commit()
+        db.flush()
+        write.commit(id=entry.id)
         db.refresh(entry)
 
         calc_result = trigger_calculation(entry.user_id)
@@ -497,7 +510,9 @@ def create_user_wake(data: schemas.UsersTargetWakingPeriodCreate, db: Session = 
 def _replayed_intake(db, data, operation_id):
     # Serialize first writes for this owner; the composite key also enforces
     # uniqueness if two API instances serve the same request concurrently.
-    db.query(User).filter(User.user_id == data.user_id).with_for_update().one()
+    lock_owner(db, data.user_id)
+    if db.get(models.RecordReceipt, (data.user_id, operation_id)) is not None:
+        raise HTTPException(409, "operation_conflict")
     previous = db.get(models.IntakeSubmission, (data.user_id, operation_id))
     if previous is None:
         return None
@@ -676,9 +691,15 @@ def get_intake_data(user_id: UUID = Depends(scoped_user_id), db: Session = Depen
 
 # PUT 和 DELETE: 修改和刪除 sleep, wake, intake ================================================================================================
 @protected.put("/users_sleep/{entry_id}", response_model=schemas.UsersRealSleepDataCreate_API_Response)
-def update_user_sleep(entry_id: int, data: schemas.UsersRealSleepDataUpdate, db: Session = Depends(get_db)):
+def update_user_sleep(entry_id: int, data: schemas.UsersRealSleepDataUpdate,
+        operation_id: OperationKey = None, owner: UUID = Depends(scoped_user_id),
+        db: Session = Depends(get_db)):
     try:
+        write = RecordWrite(db, owner, operation_id, f"sleep:update:{entry_id}", data)
+        if write.replay:
+            return write.replay
         old_entry = db.query(models.UsersRealSleepData).filter(
+            models.UsersRealSleepData.user_id == owner,
             models.UsersRealSleepData.id == entry_id,
             models.UsersRealSleepData.is_active == True,
             models.UsersRealSleepData.deleted_at.is_(None),
@@ -686,6 +707,8 @@ def update_user_sleep(entry_id: int, data: schemas.UsersRealSleepDataUpdate, db:
         ).first()
 
         if not old_entry:
+            if operation_id is not None:
+                raise HTTPException(409, "record_version_conflict")
             raise HTTPException(status_code=404, detail="Sleep entry not found or already inactive")
 
         _validate_time_range(
@@ -723,7 +746,8 @@ def update_user_sleep(entry_id: int, data: schemas.UsersRealSleepDataUpdate, db:
         )
 
         db.add(new_entry)
-        db.commit()
+        db.flush()
+        write.commit(id=new_entry.id)
         db.refresh(new_entry)
 
         calc_result = trigger_calculation(new_entry.user_id)
@@ -741,9 +765,15 @@ def update_user_sleep(entry_id: int, data: schemas.UsersRealSleepDataUpdate, db:
         raise HTTPException(status_code=500, detail="database_operation_failed")
 
 @protected.delete("/users_sleep/{entry_id}", response_model=schemas.UsersRealSleepDataCreate_API_Response)
-def delete_user_sleep(entry_id: int, db: Session = Depends(get_db)):
+def delete_user_sleep(entry_id: int,
+        operation_id: OperationKey = None, owner: UUID = Depends(scoped_user_id),
+        db: Session = Depends(get_db)):
     try:
+        write = RecordWrite(db, owner, operation_id, f"sleep:delete:{entry_id}")
+        if write.replay:
+            return write.replay
         entry = db.query(models.UsersRealSleepData).filter(
+            models.UsersRealSleepData.user_id == owner,
             models.UsersRealSleepData.id == entry_id,
             models.UsersRealSleepData.is_active == True,
             models.UsersRealSleepData.deleted_at.is_(None),
@@ -751,6 +781,8 @@ def delete_user_sleep(entry_id: int, db: Session = Depends(get_db)):
         ).first()
 
         if not entry:
+            if operation_id is not None:
+                raise HTTPException(409, "record_version_conflict")
             raise HTTPException(status_code=404, detail="Sleep entry not found or already inactive")
 
         now = datetime.now(timezone.utc)
@@ -759,7 +791,7 @@ def delete_user_sleep(entry_id: int, db: Session = Depends(get_db)):
         entry.deleted_at = now
         entry.updated_at = now
 
-        db.commit()
+        write.commit(id=entry.id)
 
         calc_result = trigger_calculation(entry.user_id)
 
@@ -776,9 +808,15 @@ def delete_user_sleep(entry_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail="database_operation_failed")
     
 @protected.put("/users_wake/{entry_id}", response_model=schemas.UsersTargetWakingPeriodCreate_API_Response)
-def update_user_wake(entry_id: int, data: schemas.UsersTargetWakingPeriodUpdate, db: Session = Depends(get_db)):
+def update_user_wake(entry_id: int, data: schemas.UsersTargetWakingPeriodUpdate,
+        operation_id: OperationKey = None, owner: UUID = Depends(scoped_user_id),
+        db: Session = Depends(get_db)):
     try:
+        write = RecordWrite(db, owner, operation_id, f"wake:update:{entry_id}", data)
+        if write.replay:
+            return write.replay
         old_entry = db.query(models.UsersTargetWakingPeriod).filter(
+            models.UsersTargetWakingPeriod.user_id == owner,
             models.UsersTargetWakingPeriod.id == entry_id,
             models.UsersTargetWakingPeriod.is_active == True,
             models.UsersTargetWakingPeriod.deleted_at.is_(None),
@@ -786,6 +824,8 @@ def update_user_wake(entry_id: int, data: schemas.UsersTargetWakingPeriodUpdate,
         ).first()
 
         if not old_entry:
+            if operation_id is not None:
+                raise HTTPException(409, "record_version_conflict")
             raise HTTPException(status_code=404, detail="Wake entry not found or already inactive")
 
         _validate_time_range(
@@ -823,7 +863,8 @@ def update_user_wake(entry_id: int, data: schemas.UsersTargetWakingPeriodUpdate,
         )
 
         db.add(new_entry)
-        db.commit()
+        db.flush()
+        write.commit(id=new_entry.id)
         db.refresh(new_entry)
 
         calc_result = trigger_calculation(new_entry.user_id)
@@ -841,9 +882,15 @@ def update_user_wake(entry_id: int, data: schemas.UsersTargetWakingPeriodUpdate,
         raise HTTPException(status_code=500, detail="database_operation_failed")
 
 @protected.delete("/users_wake/{entry_id}", response_model=schemas.UsersTargetWakingPeriodCreate_API_Response)
-def delete_user_wake(entry_id: int, db: Session = Depends(get_db)):
+def delete_user_wake(entry_id: int,
+        operation_id: OperationKey = None, owner: UUID = Depends(scoped_user_id),
+        db: Session = Depends(get_db)):
     try:
+        write = RecordWrite(db, owner, operation_id, f"wake:delete:{entry_id}")
+        if write.replay:
+            return write.replay
         entry = db.query(models.UsersTargetWakingPeriod).filter(
+            models.UsersTargetWakingPeriod.user_id == owner,
             models.UsersTargetWakingPeriod.id == entry_id,
             models.UsersTargetWakingPeriod.is_active == True,
             models.UsersTargetWakingPeriod.deleted_at.is_(None),
@@ -851,6 +898,8 @@ def delete_user_wake(entry_id: int, db: Session = Depends(get_db)):
         ).first()
 
         if not entry:
+            if operation_id is not None:
+                raise HTTPException(409, "record_version_conflict")
             raise HTTPException(status_code=404, detail="Wake entry not found or already inactive")
 
         now = datetime.now(timezone.utc)
@@ -859,7 +908,7 @@ def delete_user_wake(entry_id: int, db: Session = Depends(get_db)):
         entry.deleted_at = now
         entry.updated_at = now
 
-        db.commit()
+        write.commit(id=entry.id)
 
         calc_result = trigger_calculation(entry.user_id)
 
@@ -876,9 +925,15 @@ def delete_user_wake(entry_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=500, detail="database_operation_failed")
 
 @protected.put("/users_intake/{entry_id}", response_model=schemas.UsersRealTimeIntakeCreate_API_Response)
-def update_user_intake(entry_id: int, data: schemas.UsersRealTimeIntakeUpdate, db: Session = Depends(get_db)):
+def update_user_intake(entry_id: int, data: schemas.UsersRealTimeIntakeUpdate,
+        operation_id: OperationKey = None, owner: UUID = Depends(scoped_user_id),
+        db: Session = Depends(get_db)):
     try:
+        write = RecordWrite(db, owner, operation_id, f"intake:update:{entry_id}", data)
+        if write.replay:
+            return write.replay
         old_entry = db.query(models.UsersRealTimeIntake).filter(
+            models.UsersRealTimeIntake.user_id == owner,
             models.UsersRealTimeIntake.id == entry_id,
             models.UsersRealTimeIntake.is_active == True,
             models.UsersRealTimeIntake.deleted_at.is_(None),
@@ -886,6 +941,8 @@ def update_user_intake(entry_id: int, data: schemas.UsersRealTimeIntakeUpdate, d
         ).first()
 
         if not old_entry:
+            if operation_id is not None:
+                raise HTTPException(409, "record_version_conflict")
             raise HTTPException(status_code=404, detail="Intake entry not found or already inactive")
 
         _validate_caffeine_intake(data.drink_name, data.caffeine_amount)
@@ -910,7 +967,8 @@ def update_user_intake(entry_id: int, data: schemas.UsersRealTimeIntakeUpdate, d
         )
 
         db.add(new_entry)
-        db.commit()
+        db.flush()
+        write.commit(id=new_entry.id)
         db.refresh(new_entry)
 
         calc_result = trigger_calculation(new_entry.user_id)
@@ -928,9 +986,15 @@ def update_user_intake(entry_id: int, data: schemas.UsersRealTimeIntakeUpdate, d
         raise HTTPException(status_code=500, detail="database_operation_failed")
 
 @protected.delete("/users_intake/{entry_id}", response_model=schemas.UsersRealTimeIntakeCreate_API_Response)
-def delete_user_intake(entry_id: int, db: Session = Depends(get_db)):
+def delete_user_intake(entry_id: int,
+        operation_id: OperationKey = None, owner: UUID = Depends(scoped_user_id),
+        db: Session = Depends(get_db)):
     try:
+        write = RecordWrite(db, owner, operation_id, f"intake:delete:{entry_id}")
+        if write.replay:
+            return write.replay
         entry = db.query(models.UsersRealTimeIntake).filter(
+            models.UsersRealTimeIntake.user_id == owner,
             models.UsersRealTimeIntake.id == entry_id,
             models.UsersRealTimeIntake.is_active == True,
             models.UsersRealTimeIntake.deleted_at.is_(None),
@@ -938,6 +1002,8 @@ def delete_user_intake(entry_id: int, db: Session = Depends(get_db)):
         ).first()
 
         if not entry:
+            if operation_id is not None:
+                raise HTTPException(409, "record_version_conflict")
             raise HTTPException(status_code=404, detail="Intake entry not found or already inactive")
 
         now = datetime.now(timezone.utc)
@@ -946,7 +1012,7 @@ def delete_user_intake(entry_id: int, db: Session = Depends(get_db)):
         entry.deleted_at = now
         entry.updated_at = now
 
-        db.commit()
+        write.commit(id=entry.id)
 
         calc_result = trigger_calculation(entry.user_id)
 

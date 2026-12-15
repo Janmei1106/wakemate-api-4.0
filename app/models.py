@@ -1,7 +1,7 @@
 # app/models.py
 from sqlalchemy import (
     Column, Integer, String, DateTime, Numeric, Time,
-    Float, Boolean, ForeignKey
+    Float, Boolean, ForeignKey, JSON
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -130,6 +130,17 @@ class UsersRealTimeIntake(Base):
     edited_from_id = Column(Integer, ForeignKey("users_real_time_intake.id"), nullable=True)
 
     user = relationship("User", back_populates="intake_data")
+
+
+class RecordReceipt(Base):
+    """Durable outcome of one mobile write; never duplicate the health payload."""
+    __tablename__ = "record_receipts"
+
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.user_id"), primary_key=True)
+    operation_id = Column(UUID(as_uuid=True), primary_key=True)
+    fingerprint = Column(String(64), nullable=False)
+    result = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class IntakeSubmission(Base):
