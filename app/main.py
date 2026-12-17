@@ -28,6 +28,10 @@ from .database import engine, SessionLocal, get_db
 from .auth import router as auth_router, enforce_data_owner, scoped_user_id, cleanup_expired_sessions
 from .google_login import router as google_login_router
 from .feedback import router as feedback_router
+from .line_routes import router as line_router
+from .line_webhook import router as line_webhook_router
+from . import line_models  # noqa: F401  Register LINE tables on the shared metadata.
+from .line_schema import LINE_TABLE_STATEMENTS
 from pydantic import BaseModel
 from apscheduler.schedulers.background import BackgroundScheduler
 import atexit
@@ -48,6 +52,8 @@ protected = APIRouter(dependencies=[Depends(enforce_data_owner)])
 app.include_router(auth_router)
 app.include_router(google_login_router)
 app.include_router(feedback_router)
+app.include_router(line_router)
+app.include_router(line_webhook_router)
 
 
 class QuestionnaireLinksResponse(BaseModel):
@@ -309,6 +315,15 @@ def scheduled_job():
 
 scheduler = BackgroundScheduler()
 scheduler.add_job(scheduled_job, "interval", hours=1)
+
+
+def line_reminder_job():
+    from app.line_dispatch import dispatch_due_reminders
+    with SessionLocal() as session:
+        dispatch_due_reminders(session)
+
+
+scheduler.add_job(line_reminder_job, "interval", minutes=1, id="line_caffeine_reminder", replace_existing=True)
 @app.on_event("startup")
 def startup():
     models.Base.metadata.create_all(bind=engine)
@@ -318,6 +333,9 @@ def startup():
         with engine.begin() as connection:
             connection.execute(text("""ALTER TABLE alertness_data_for_visualization
                 ADD COLUMN IF NOT EXISTS source_data_latest_at TIMESTAMPTZ"""))
+        with engine.begin() as connection:
+            for statement in LINE_TABLE_STATEMENTS:
+                connection.execute(text(statement))
     if os.getenv("RUN_BACKGROUND_JOBS", "true").lower() == "true" and not scheduler.running:
         scheduler.start()
 atexit.register(lambda: scheduler.shutdown() if scheduler.running else None)
